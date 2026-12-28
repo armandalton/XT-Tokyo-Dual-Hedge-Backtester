@@ -1,0 +1,70 @@
+name: Run Tokyo Hedge Backtest
+
+on:
+  workflow_dispatch:
+    inputs:
+      symbol:
+        description: "Select cryptocurrency"
+        required: true
+        type: choice
+        options:
+          - btc_usdt
+          - eth_usdt
+          - sol_usdt
+          - bnb_usdt
+          - xrp_usdt
+          - ada_usdt
+
+      days:
+        description: "Historical period"
+        required: true
+        type: choice
+        options:
+          - "30"
+          - "60"
+          - "100"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tokyo-hedge-backtest
+  cancel-in-progress: false
+
+jobs:
+  backtest:
+    name: Tokyo Dual Hedge
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Run backtest
+        run: |
+          python backtest.py \
+            --symbol "${{ inputs.symbol }}" \
+            --days "${{ inputs.days }}" \
+            --fee 0.0006 \
+            --notional 1000
+
+      - name: Upload backtest results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: Tokyo-Hedge-${{ inputs.symbol }}-${{ inputs.days }}-days
+          path: results/
+          if-no-files-found: warn
+          retention-days: 90
