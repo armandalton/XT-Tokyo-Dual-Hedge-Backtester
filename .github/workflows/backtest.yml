@@ -24,6 +24,26 @@ on:
           - "60"
           - "100"
 
+      stop_percent:
+        description: "Stop Loss Percentage"
+        required: true
+        type: choice
+        options:
+          - "0.5"
+          - "0.8"
+          - "0.9"
+          - "1.0"
+          - "1.5"
+
+      session:
+        description: "Trading Session"
+        required: true
+        type: choice
+        options:
+          - tokyo
+          - london
+          - new_york
+
 permissions:
   contents: read
 
@@ -33,9 +53,9 @@ concurrency:
 
 jobs:
   backtest:
-    name: Tokyo Dual Hedge
+    name: Dual Hedge Backtest
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 40
 
     steps:
       - name: Checkout repository
@@ -52,19 +72,21 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
-      - name: Run backtest
+      - name: Run Backtest
         run: |
           python backtest.py \
             --symbol "${{ inputs.symbol }}" \
             --days "${{ inputs.days }}" \
+            --stop-percent "${{ inputs.stop_percent }}" \
+            --session "${{ inputs.session }}" \
             --fee 0.0006 \
             --notional 1000
 
-      - name: Upload backtest results
+      - name: Upload Results
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: Tokyo-Hedge-${{ inputs.symbol }}-${{ inputs.days }}-days
+          name: Hedge-${{ inputs.symbol }}-${{ inputs.session }}-${{ inputs.stop_percent }}SL-${{ inputs.days }}days
           path: results/
           if-no-files-found: warn
           retention-days: 90
