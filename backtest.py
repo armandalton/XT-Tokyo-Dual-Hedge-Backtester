@@ -1,3 +1,4 @@
+
 import os
 import sys
 import csv
@@ -10,22 +11,14 @@ from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 from bisect import bisect_left
 
-# ==================================================
-# CONFIGURATION
-# ==================================================
-
 BASE_URL = "https://fapi.xt.com"
 KLINE_URL = BASE_URL + "/future/market/v1/public/q/kline"
 
 UTC = timezone.utc
 
 SYMBOLS = [
-    "btc_usdt",
-    "eth_usdt",
-    "sol_usdt",
-    "bnb_usdt",
-    "xrp_usdt",
-    "ada_usdt"
+    "btc_usdt", "eth_usdt", "sol_usdt",
+    "bnb_usdt", "xrp_usdt", "ada_usdt"
 ]
 
 SESSIONS = {
@@ -52,15 +45,13 @@ INTERVALS = {
 }
 
 RR = 2.2
-
 DEFAULT_FEE = 0.0006
 DEFAULT_NOTIONAL = 1000.0
-
 MAX_RETRIES = 6
 
 
 # ==================================================
-# TIME UTILITIES
+# TIME
 # ==================================================
 
 def to_ms(dt):
@@ -76,7 +67,7 @@ def align_time(ms, interval):
 
 
 # ==================================================
-# API
+# XT API
 # ==================================================
 
 def api_request(symbol, interval, start_ms, end_ms):
@@ -94,7 +85,6 @@ def api_request(symbol, interval, start_ms, end_ms):
     for attempt in range(MAX_RETRIES):
 
         try:
-
             response = requests.get(
                 KLINE_URL,
                 params=params,
@@ -106,23 +96,14 @@ def api_request(symbol, interval, start_ms, end_ms):
                 continue
 
             response.raise_for_status()
-
             data = response.json()
 
             error = data.get("error")
 
             if error:
-                if isinstance(error, dict):
-                    code = error.get("code")
-                    message = error.get("msg")
-                else:
-                    code = error
-                    message = ""
-
-                if code:
-                    raise RuntimeError(
-                        f"XT API error: {code} {message}"
-                    )
+                raise RuntimeError(
+                    f"XT API error: {error}"
+                )
 
             if data.get("returnCode") not in (0, "0", None):
                 raise RuntimeError(
@@ -139,7 +120,6 @@ def api_request(symbol, interval, start_ms, end_ms):
             return result
 
         except Exception as exc:
-
             last_error = exc
 
             if attempt < MAX_RETRIES - 1:
@@ -194,88 +174,70 @@ def parse_candle(item):
 
 
 # ==================================================
-# HISTORICAL DATA
+# HISTORICAL DATA - FIXED PAGINATION
 # ==================================================
 
 def fetch_history(symbol, interval, start_ms, end_ms):
 
     step = INTERVALS[interval]
 
+    # 1400 candles per request, below XT's 1500 limit.
+    chunk_size = 1400 * step
+
     cursor = align_time(start_ms, step)
 
     candles = {}
 
-    print(
-        f"\nDownloading {symbol} | {interval}"
+    print(f"\nDownloading {symbol} | {interval}")
+
+    total_windows = (
+        (end_ms - cursor + chunk_size - 1) // chunk_size
     )
 
+    window_number = 0
+
     while cursor < end_ms:
+
+        window_end = min(
+            cursor + chunk_size,
+            end_ms
+        )
 
         batch_raw = api_request(
             symbol,
             interval,
             cursor,
-            end_ms
+            window_end
         )
 
         batch = [
-            parse_candle(x)
-            for x in batch_raw
+            parse_candle(item)
+            for item in batch_raw
         ]
 
-        if not batch:
-            break
-
         batch.sort(key=lambda x: x["t"])
-
-        new_count = 0
 
         for candle in batch:
 
             timestamp = candle["t"]
 
-            if start_ms <= timestamp < end_ms:
-
-                if timestamp not in candles:
-                    new_count += 1
-
+            if cursor <= timestamp < window_end:
                 candles[timestamp] = candle
 
-        last_timestamp = batch[-1]["t"]
-
-        if last_timestamp < cursor:
-            raise RuntimeError(
-                "XT pagination moved backwards."
-            )
-
-        next_cursor = align_time(
-            last_timestamp,
-            step
-        ) + step
-
-        if next_cursor <= cursor:
-            raise RuntimeError(
-                "XT pagination did not advance."
-            )
+        window_number += 1
 
         print(
-            f"\rCandles downloaded: {len(candles)}",
+            f"\rWindow {window_number}/{total_windows} | "
+            f"Candles: {len(candles)}",
             end="",
             flush=True
         )
 
-        if len(batch) < 1500:
-            break
+        # Always advance to the next requested time window.
+        # Do not stop just because the current response is empty.
+        cursor = window_end
 
-        if new_count == 0:
-            raise RuntimeError(
-                "No new candles received. "
-                "Stopping to prevent pagination loop."
-            )
-
-        cursor = next_cursor
-
-        time.sleep(0.15)
+        time.sleep(0.12)
 
     print()
 
@@ -288,6 +250,15 @@ def fetch_history(symbol, interval, start_ms, end_ms):
         raise RuntimeError(
             f"No {interval} data received."
         )
+
+    print(
+        "Downloaded range:",
+        from_ms(result[0]["t"]).isoformat(),
+        "->",
+        from_ms(result[-1]["t"]).isoformat()
+    )
+
+    print("Total candles:", len(result))
 
     return result
 
@@ -362,7 +333,6 @@ def make_entries(
     }
 
     available = []
-
     missing = []
 
     for item in session_starts:
@@ -391,6 +361,7 @@ def make_entries(
         })
 
     if len(available) < days:
+
         raise RuntimeError(
             f"Only {len(available)} completed sessions found; "
             f"{days} requested. Missing dates: {missing}"
@@ -442,21 +413,15 @@ def calculate_pnl(
             (entry - exit_price) / entry
         ) * 100
 
-    entry_notional = notional
+    entry_fee = notional * fee_rate
 
-    exit_notional = (
-        notional * exit_price / entry
-    )
-
-    entry_fee = entry_notional * fee_rate
+    exit_notional = notional * exit_price / entry
 
     exit_fee = exit_notional * fee_rate
 
     fees = entry_fee + exit_fee
 
-    gross_usdt = (
-        notional * gross_pct / 100
-    )
+    gross_usdt = notional * gross_pct / 100
 
     net_usdt = gross_usdt - fees
 
@@ -489,23 +454,15 @@ def simulate_leg(
 
     if side == "LONG":
 
-        stop_price = entry_price * (
-            1 - stop_pct
-        )
+        stop_price = entry_price * (1 - stop_pct)
 
-        target_price = entry_price * (
-            1 + stop_pct * RR
-        )
+        target_price = entry_price * (1 + stop_pct * RR)
 
     else:
 
-        stop_price = entry_price * (
-            1 + stop_pct
-        )
+        stop_price = entry_price * (1 + stop_pct)
 
-        target_price = entry_price * (
-            1 - stop_pct * RR
-        )
+        target_price = entry_price * (1 - stop_pct * RR)
 
     exit_price = None
     exit_time = None
@@ -633,8 +590,6 @@ def run_backtest(
 
     earliest_start = starts[0]["start_ms"]
 
-    latest_start = starts[-1]["start_ms"]
-
     print("\n" + "=" * 55)
     print("XT DUAL HEDGE BACKTEST")
     print("=" * 55)
@@ -648,7 +603,6 @@ def run_backtest(
     print("Fee per side:", fee_rate * 100, "%")
     print("Notional per position:", notional)
 
-    # Download the complete required historical range.
     candles_30m = fetch_history(
         symbol,
         "30m",
@@ -670,7 +624,6 @@ def run_backtest(
         now_ms
     )
 
-    # Exclude incomplete one-minute candles.
     completed_minute_end = align_time(
         now_ms,
         INTERVALS["1m"]
@@ -740,7 +693,6 @@ def run_backtest(
                 f"No 1m execution candles for {entry['date']}"
             )
 
-        # Every minute must be present.
         if session_minutes[0]["t"] != start_time:
 
             raise RuntimeError(
@@ -878,25 +830,21 @@ def side_statistics(trades, side):
 def summarize(trades, daily):
 
     total = sum(
-        x["combined_pnl"]
-        for x in daily
+        x["combined_pnl"] for x in daily
     )
 
     positive_days = sum(
-        x["combined_pnl"] > 0
-        for x in daily
+        x["combined_pnl"] > 0 for x in daily
     )
 
     negative_days = sum(
-        x["combined_pnl"] < 0
-        for x in daily
+        x["combined_pnl"] < 0 for x in daily
     )
 
     flat_days = len(daily) - positive_days - negative_days
 
     total_fees = sum(
-        x["fee_usdt"]
-        for x in trades
+        x["fee_usdt"] for x in trades
     )
 
     cumulative = 0
@@ -909,11 +857,9 @@ def summarize(trades, daily):
 
         peak = max(peak, cumulative)
 
-        drawdown = peak - cumulative
-
         max_drawdown = max(
             max_drawdown,
-            drawdown
+            peak - cumulative
         )
 
     winning_pnl = sum(
