@@ -1,4 +1,3 @@
-
 import os
 import sys
 import csv
@@ -11,33 +10,24 @@ from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 from bisect import bisect_left
 
+# ==================================================
+# CONFIG
+# ==================================================
+
 BASE_URL = "https://fapi.xt.com"
 KLINE_URL = BASE_URL + "/future/market/v1/public/q/kline"
 
 UTC = timezone.utc
+TEHRAN = ZoneInfo("Asia/Tehran")
 
 SYMBOLS = [
-    "btc_usdt", "eth_usdt", "sol_usdt",
-    "bnb_usdt", "xrp_usdt", "ada_usdt"
+    "btc_usdt",
+    "eth_usdt",
+    "sol_usdt",
+    "bnb_usdt",
+    "xrp_usdt",
+    "ada_usdt"
 ]
-
-SESSIONS = {
-    "tokyo": {
-        "timezone": "Asia/Tokyo",
-        "hour": 9,
-        "minute": 0
-    },
-    "london": {
-        "timezone": "Europe/London",
-        "hour": 8,
-        "minute": 0
-    },
-    "new_york": {
-        "timezone": "America/New_York",
-        "hour": 8,
-        "minute": 0
-    }
-}
 
 INTERVALS = {
     "1m": 60_000,
@@ -47,6 +37,7 @@ INTERVALS = {
 RR = 2.2
 DEFAULT_FEE = 0.0006
 DEFAULT_NOTIONAL = 1000.0
+
 MAX_RETRIES = 6
 
 
@@ -64,6 +55,81 @@ def from_ms(ms):
 
 def align_time(ms, interval):
     return (ms // interval) * interval
+
+
+def parse_entry_time(value):
+    try:
+        parts = value.split(":")
+        if len(parts) != 2:
+            raise ValueError
+
+        hour = int(parts[0])
+        minute = int(parts[1])
+
+    except (ValueError, AttributeError):
+        raise ValueError(
+            "Entry time must be HH:MM, for example 01:00."
+        )
+
+    if not 0 <= hour <= 23:
+        raise ValueError("Hour must be between 00 and 23.")
+
+    if minute not in (0, 30):
+        raise ValueError(
+            "Minute must be 00 or 30 because the entry candle is 30m."
+        )
+
+    return hour, minute
+
+
+def generate_daily_starts(entry_time, days):
+    """
+    The selected time is the CLOSE time of the 30m candle.
+
+    Example:
+        entry_time = 01:00
+        candle     = 00:30 -> 01:00
+        entry       = 01:00 at candle close
+
+    All dates and times use Asia/Tehran.
+    """
+
+    hour, minute = parse_entry_time(entry_time)
+
+    today = datetime.now(TEHRAN).date()
+
+    first_date = today - timedelta(days=days + 8)
+
+    starts = []
+
+    for offset in range(days + 9):
+
+        day = first_date + timedelta(days=offset)
+
+        local_entry = datetime(
+            day.year,
+            day.month,
+            day.day,
+            hour,
+            minute,
+            tzinfo=TEHRAN
+        )
+
+        local_candle_start = (
+            local_entry - timedelta(minutes=30)
+        )
+
+        starts.append({
+            "date": day.isoformat(),
+            "candle_start_ms": to_ms(
+                local_candle_start.astimezone(UTC)
+            ),
+            "entry_time_ms": to_ms(
+                local_entry.astimezone(UTC)
+            )
+        })
+
+    return starts
 
 
 # ==================================================
@@ -85,6 +151,7 @@ def api_request(symbol, interval, start_ms, end_ms):
     for attempt in range(MAX_RETRIES):
 
         try:
+
             response = requests.get(
                 KLINE_URL,
                 params=params,
@@ -96,6 +163,7 @@ def api_request(symbol, interval, start_ms, end_ms):
                 continue
 
             response.raise_for_status()
+
             data = response.json()
 
             error = data.get("error")
@@ -120,6 +188,7 @@ def api_request(symbol, interval, start_ms, end_ms):
             return result
 
         except Exception as exc:
+
             last_error = exc
 
             if attempt < MAX_RETRIES - 1:
@@ -158,7 +227,7 @@ def parse_candle(item):
         candle["c"]
     ]
 
-    if any(p <= 0 for p in prices):
+    if any(price <= 0 for price in prices):
         raise ValueError("Invalid candle price.")
 
     if candle["h"] < max(candle["o"], candle["c"]):
@@ -174,14 +243,13 @@ def parse_candle(item):
 
 
 # ==================================================
-# HISTORICAL DATA - FIXED PAGINATION
+# HISTORICAL DATA
 # ==================================================
 
 def fetch_history(symbol, interval, start_ms, end_ms):
 
     step = INTERVALS[interval]
 
-    # 1400 candles per request, below XT's 1500 limit.
     chunk_size = 1400 * step
 
     cursor = align_time(start_ms, step)
@@ -233,8 +301,6 @@ def fetch_history(symbol, interval, start_ms, end_ms):
             flush=True
         )
 
-        # Always advance to the next requested time window.
-        # Do not stop just because the current response is empty.
         cursor = window_end
 
         time.sleep(0.12)
@@ -264,65 +330,12 @@ def fetch_history(symbol, interval, start_ms, end_ms):
 
 
 # ==================================================
-# SESSION CALENDAR
-# ==================================================
-
-def get_session_config(session):
-
-    if session not in SESSIONS:
-        raise ValueError("Invalid session.")
-
-    config = SESSIONS[session]
-
-    return {
-        "timezone": ZoneInfo(config["timezone"]),
-        "hour": config["hour"],
-        "minute": config["minute"]
-    }
-
-
-def generate_session_starts(session, days):
-
-    config = get_session_config(session)
-
-    tz = config["timezone"]
-
-    today = datetime.now(tz).date()
-
-    first_date = today - timedelta(days=days + 8)
-
-    starts = []
-
-    for offset in range(days + 9):
-
-        day = first_date + timedelta(days=offset)
-
-        local_start = datetime(
-            day.year,
-            day.month,
-            day.day,
-            config["hour"],
-            config["minute"],
-            tzinfo=tz
-        )
-
-        starts.append({
-            "date": day.isoformat(),
-            "start_ms": to_ms(
-                local_start.astimezone(UTC)
-            )
-        })
-
-    return starts
-
-
-# ==================================================
-# ENTRY GENERATION
+# DAILY ENTRY GENERATION
 # ==================================================
 
 def make_entries(
     candles_30m,
-    session_starts,
+    daily_starts,
     days,
     now_ms
 ):
@@ -335,16 +348,16 @@ def make_entries(
     available = []
     missing = []
 
-    for item in session_starts:
+    for item in daily_starts:
 
-        start_ms = item["start_ms"]
+        candle_start_ms = item["candle_start_ms"]
+        entry_time_ms = item["entry_time_ms"]
 
-        close_ms = start_ms + INTERVALS["30m"]
-
-        if close_ms > now_ms:
+        # Do not use a candle that has not closed yet.
+        if entry_time_ms > now_ms:
             continue
 
-        candle = index.get(start_ms)
+        candle = index.get(candle_start_ms)
 
         if candle is None:
             missing.append(item["date"])
@@ -352,37 +365,42 @@ def make_entries(
 
         available.append({
             "date": item["date"],
-            "session_start": start_ms,
-            "entry_time": close_ms,
+            "candle_start": candle_start_ms,
+            "entry_time": entry_time_ms,
             "entry_price": candle["c"],
-            "session_open": candle["o"],
-            "first_candle_high": candle["h"],
-            "first_candle_low": candle["l"]
+            "entry_candle_open": candle["o"],
+            "entry_candle_high": candle["h"],
+            "entry_candle_low": candle["l"]
         })
 
     if len(available) < days:
 
         raise RuntimeError(
-            f"Only {len(available)} completed sessions found; "
+            f"Only {len(available)} completed entry candles found; "
             f"{days} requested. Missing dates: {missing}"
         )
 
     selected = available[-days:]
 
-    for previous, current in zip(selected, selected[1:]):
+    for previous, current in zip(
+        selected,
+        selected[1:]
+    ):
 
         previous_date = datetime.strptime(
-            previous["date"], "%Y-%m-%d"
+            previous["date"],
+            "%Y-%m-%d"
         ).date()
 
         current_date = datetime.strptime(
-            current["date"], "%Y-%m-%d"
+            current["date"],
+            "%Y-%m-%d"
         ).date()
 
         if current_date - previous_date != timedelta(days=1):
 
             raise RuntimeError(
-                f"Missing session between "
+                f"Missing daily entry candle between "
                 f"{previous['date']} and {current['date']}."
             )
 
@@ -415,13 +433,17 @@ def calculate_pnl(
 
     entry_fee = notional * fee_rate
 
-    exit_notional = notional * exit_price / entry
+    exit_notional = (
+        notional * exit_price / entry
+    )
 
     exit_fee = exit_notional * fee_rate
 
     fees = entry_fee + exit_fee
 
-    gross_usdt = notional * gross_pct / 100
+    gross_usdt = (
+        notional * gross_pct / 100
+    )
 
     net_usdt = gross_usdt - fees
 
@@ -454,15 +476,23 @@ def simulate_leg(
 
     if side == "LONG":
 
-        stop_price = entry_price * (1 - stop_pct)
+        stop_price = (
+            entry_price * (1 - stop_pct)
+        )
 
-        target_price = entry_price * (1 + stop_pct * RR)
+        target_price = (
+            entry_price * (1 + stop_pct * RR)
+        )
 
     else:
 
-        stop_price = entry_price * (1 + stop_pct)
+        stop_price = (
+            entry_price * (1 + stop_pct)
+        )
 
-        target_price = entry_price * (1 - stop_pct * RR)
+        target_price = (
+            entry_price * (1 - stop_pct * RR)
+        )
 
     exit_price = None
     exit_time = None
@@ -479,6 +509,9 @@ def simulate_leg(
             stop_hit = l <= stop_price
             target_hit = h >= target_price
 
+            # Conservative rule:
+            # If SL and TP are both touched in one candle,
+            # assume SL happened first.
             if stop_hit:
 
                 exit_price = (
@@ -533,17 +566,15 @@ def simulate_leg(
                 exit_reason = "TP"
 
         if exit_reason:
-
             exit_time = candle["t"]
-
             break
 
+    # If neither SL nor TP was reached,
+    # close the remaining position at expiry.
     if exit_price is None:
 
         exit_price = expiry["price"]
-
         exit_time = expiry["time"]
-
         exit_reason = expiry["reason"]
 
     pnl = calculate_pnl(
@@ -575,7 +606,7 @@ def simulate_leg(
 def run_backtest(
     symbol,
     days,
-    session,
+    entry_time,
     stop_pct,
     fee_rate,
     notional
@@ -583,26 +614,29 @@ def run_backtest(
 
     now_ms = int(time.time() * 1000)
 
-    starts = generate_session_starts(
-        session,
+    starts = generate_daily_starts(
+        entry_time,
         days
     )
 
-    earliest_start = starts[0]["start_ms"]
+    earliest_start = starts[0]["candle_start_ms"]
 
-    print("\n" + "=" * 55)
-    print("XT DUAL HEDGE BACKTEST")
-    print("=" * 55)
+    print("\n" + "=" * 60)
+    print("XT DAILY-TIME DUAL HEDGE BACKTEST")
+    print("=" * 60)
 
     print("Symbol:", symbol)
-    print("Session:", session)
-    print("Period:", days)
+    print("Timezone: Asia/Tehran")
+    print("Entry time (Tehran):", entry_time)
+    print("Entry candle: 30m candle ending at selected time")
+    print("Period:", days, "days")
     print("Stop:", stop_pct * 100, "%")
     print("Target:", stop_pct * RR * 100, "%")
-    print("RR:", RR)
+    print("Risk/Reward:", RR)
     print("Fee per side:", fee_rate * 100, "%")
     print("Notional per position:", notional)
 
+    # Download 30m candles to identify entry prices.
     candles_30m = fetch_history(
         symbol,
         "30m",
@@ -610,6 +644,7 @@ def run_backtest(
         now_ms
     )
 
+    # Download 1m candles for SL/TP simulation.
     candles_1m = fetch_history(
         symbol,
         "1m",
@@ -624,19 +659,22 @@ def run_backtest(
         now_ms
     )
 
+    # Keep only fully completed 1m candles.
     completed_minute_end = align_time(
         now_ms,
         INTERVALS["1m"]
     )
 
     candles_1m = [
-        c for c in candles_1m
-        if c["t"] + INTERVALS["1m"]
+        candle
+        for candle in candles_1m
+        if candle["t"] + INTERVALS["1m"]
         <= completed_minute_end
     ]
 
     minute_times = [
-        c["t"] for c in candles_1m
+        candle["t"]
+        for candle in candles_1m
     ]
 
     trades = []
@@ -644,6 +682,7 @@ def run_backtest(
 
     for index, entry in enumerate(entries):
 
+        # The next day's entry closes any remaining positions.
         if index + 1 < len(entries):
 
             next_entry = entries[index + 1]
@@ -651,7 +690,7 @@ def run_backtest(
             expiry = {
                 "time": next_entry["entry_time"],
                 "price": next_entry["entry_price"],
-                "reason": "NEXT_SESSION_ENTRY"
+                "reason": "NEXT_DAY_ENTRY"
             }
 
             end_time = next_entry["entry_time"]
@@ -659,7 +698,9 @@ def run_backtest(
         else:
 
             if not candles_1m:
-                raise RuntimeError("No completed 1m candles.")
+                raise RuntimeError(
+                    "No completed 1m candles."
+                )
 
             last_candle = candles_1m[-1]
 
@@ -690,13 +731,13 @@ def run_backtest(
         if not session_minutes:
 
             raise RuntimeError(
-                f"No 1m execution candles for {entry['date']}"
+                f"No 1m execution candles for {entry['date']}."
             )
 
         if session_minutes[0]["t"] != start_time:
 
             raise RuntimeError(
-                f"Missing first execution candle: {entry['date']}"
+                f"Missing first execution candle: {entry['date']}."
             )
 
         expected_count = (
@@ -722,9 +763,10 @@ def run_backtest(
             ):
 
                 raise RuntimeError(
-                    f"Missing 1m interval on {entry['date']}"
+                    f"Missing 1m interval on {entry['date']}."
                 )
 
+        # Open both hedge positions at the same entry price.
         long_trade = simulate_leg(
             "LONG",
             entry,
@@ -757,6 +799,7 @@ def run_backtest(
 
         daily.append({
             "date": entry["date"],
+            "entry_time_tehran": entry_time,
             "entry_price": entry["entry_price"],
             "long_exit": long_trade["exit_reason"],
             "short_exit": short_trade["exit_reason"],
@@ -783,30 +826,36 @@ def run_backtest(
 def side_statistics(trades, side):
 
     selected = [
-        t for t in trades
-        if t["side"] == side
+        trade
+        for trade in trades
+        if trade["side"] == side
     ]
 
     wins = [
-        t for t in selected
-        if t["net_usdt"] > 0
+        trade
+        for trade in selected
+        if trade["net_usdt"] > 0
     ]
 
     losses = [
-        t for t in selected
-        if t["net_usdt"] < 0
+        trade
+        for trade in selected
+        if trade["net_usdt"] < 0
     ]
 
     total_profit = sum(
-        t["net_usdt"] for t in selected
+        trade["net_usdt"]
+        for trade in selected
     )
 
     gross_wins = sum(
-        t["net_usdt"] for t in wins
+        trade["net_usdt"]
+        for trade in wins
     )
 
     gross_losses = abs(sum(
-        t["net_usdt"] for t in losses
+        trade["net_usdt"]
+        for trade in losses
     ))
 
     return {
@@ -830,21 +879,27 @@ def side_statistics(trades, side):
 def summarize(trades, daily):
 
     total = sum(
-        x["combined_pnl"] for x in daily
+        item["combined_pnl"]
+        for item in daily
     )
 
     positive_days = sum(
-        x["combined_pnl"] > 0 for x in daily
+        item["combined_pnl"] > 0
+        for item in daily
     )
 
     negative_days = sum(
-        x["combined_pnl"] < 0 for x in daily
+        item["combined_pnl"] < 0
+        for item in daily
     )
 
-    flat_days = len(daily) - positive_days - negative_days
+    flat_days = (
+        len(daily) - positive_days - negative_days
+    )
 
     total_fees = sum(
-        x["fee_usdt"] for x in trades
+        trade["fee_usdt"]
+        for trade in trades
     )
 
     cumulative = 0
@@ -863,45 +918,59 @@ def summarize(trades, daily):
         )
 
     winning_pnl = sum(
-        x["combined_pnl"]
-        for x in daily
-        if x["combined_pnl"] > 0
+        item["combined_pnl"]
+        for item in daily
+        if item["combined_pnl"] > 0
     )
 
     losing_pnl = abs(sum(
-        x["combined_pnl"]
-        for x in daily
-        if x["combined_pnl"] < 0
+        item["combined_pnl"]
+        for item in daily
+        if item["combined_pnl"] < 0
     ))
 
     return {
         "total_days": len(daily),
         "total_positions": len(trades),
-        "long": side_statistics(trades, "LONG"),
-        "short": side_statistics(trades, "SHORT"),
+
+        "long": side_statistics(
+            trades,
+            "LONG"
+        ),
+
+        "short": side_statistics(
+            trades,
+            "SHORT"
+        ),
+
         "profitable_days": positive_days,
         "losing_days": negative_days,
         "flat_days": flat_days,
+
         "combined_win_rate_percent": (
             positive_days / len(daily) * 100
             if daily else 0
         ),
+
         "net_profit_usdt": total,
         "total_fees_usdt": total_fees,
+
         "average_daily_profit_usdt": (
             total / len(daily)
             if daily else 0
         ),
+
         "daily_profit_factor": (
             winning_pnl / losing_pnl
             if losing_pnl else None
         ),
+
         "max_drawdown_usdt": max_drawdown
     }
 
 
 # ==================================================
-# EXPORT
+# EXPORT RESULTS
 # ==================================================
 
 def save_results(trades, daily, report):
@@ -962,7 +1031,9 @@ def save_results(trades, daily, report):
 
 def main():
 
-    parser = argparse.ArgumentParser()
+    parser = argparse.ArgumentParser(
+        description="XT Daily-Time Dual Hedge Backtester"
+    )
 
     parser.add_argument(
         "--symbol",
@@ -985,9 +1056,9 @@ def main():
     )
 
     parser.add_argument(
-        "--session",
+        "--entry-time",
         required=True,
-        choices=list(SESSIONS.keys())
+        help="Daily 30m candle CLOSE time in Tehran. Example: 01:00"
     )
 
     parser.add_argument(
@@ -1004,6 +1075,8 @@ def main():
 
     args = parser.parse_args()
 
+    parse_entry_time(args.entry_time)
+
     if not 0 <= args.fee <= 0.01:
         raise ValueError("Invalid fee.")
 
@@ -1017,7 +1090,7 @@ def main():
     trades, daily = run_backtest(
         symbol=args.symbol,
         days=args.days,
-        session=args.session,
+        entry_time=args.entry_time,
         stop_pct=stop_pct,
         fee_rate=args.fee,
         notional=args.notional
@@ -1031,21 +1104,27 @@ def main():
     report = {
         "exchange": "XT Futures",
         "symbol": args.symbol,
-        "session": args.session,
-        "session_timezone": SESSIONS[args.session]["timezone"],
-        "session_start_local": (
-            f"{SESSIONS[args.session]['hour']:02d}:"
-            f"{SESSIONS[args.session]['minute']:02d}"
+
+        "timezone": "Asia/Tehran",
+        "entry_time_tehran": args.entry_time,
+
+        "entry_candle_rule": (
+            "Use the 30m candle that closes at the selected Tehran time. "
+            "Enter both LONG and SHORT at that candle close."
         ),
-        "entry_rule": "After first 30m candle closes",
+
         "period_days": args.days,
+
         "stop_loss_percent": args.stop_percent,
         "risk_reward": RR,
         "take_profit_percent": target_pct * 100,
+
         "fee_per_side_percent": args.fee * 100,
         "notional_per_position_usdt": args.notional,
+
         "funding_included": False,
         "slippage_included": False,
+
         "results": statistics
     }
 
