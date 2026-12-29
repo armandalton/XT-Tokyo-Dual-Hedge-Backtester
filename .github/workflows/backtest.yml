@@ -1,4 +1,4 @@
-name: Run Tokyo Hedge Backtest
+name: Run Daily-Time Dual Hedge Backtest
 
 on:
   workflow_dispatch:
@@ -35,25 +35,22 @@ on:
           - "1.0"
           - "1.5"
 
-      session:
-        description: "Trading Session"
+      entry_time:
+        description: "Daily entry candle CLOSE time (Tehran - HH:MM)"
         required: true
-        type: choice
-        options:
-          - tokyo
-          - london
-          - new_york
+        default: "01:00"
+        type: string
 
 permissions:
   contents: read
 
 concurrency:
-  group: tokyo-hedge-backtest
+  group: daily-time-hedge-backtest
   cancel-in-progress: false
 
 jobs:
   backtest:
-    name: Dual Hedge Backtest
+    name: Daily-Time Dual Hedge Backtest
     runs-on: ubuntu-latest
     timeout-minutes: 40
 
@@ -72,13 +69,43 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
+      - name: Validate Entry Time
+        run: |
+          python - <<'PY'
+          import sys
+
+          value = "${{ inputs.entry_time }}"
+
+          try:
+              parts = value.split(":")
+              if len(parts) != 2:
+                  raise ValueError()
+
+              hour = int(parts[0])
+              minute = int(parts[1])
+
+              if not 0 <= hour <= 23:
+                  raise ValueError()
+
+              if minute not in (0, 30):
+                  raise ValueError()
+
+          except ValueError:
+              print("Invalid entry time.")
+              print("Use HH:00 or HH:30, for example 01:00.")
+              sys.exit(1)
+
+          print("Entry time:", value)
+          print("Timezone: Asia/Tehran")
+          PY
+
       - name: Run Backtest
         run: |
           python backtest.py \
             --symbol "${{ inputs.symbol }}" \
             --days "${{ inputs.days }}" \
             --stop-percent "${{ inputs.stop_percent }}" \
-            --session "${{ inputs.session }}" \
+            --entry-time "${{ inputs.entry_time }}" \
             --fee 0.0006 \
             --notional 1000
 
@@ -86,7 +113,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: Hedge-${{ inputs.symbol }}-${{ inputs.session }}-${{ inputs.stop_percent }}SL-${{ inputs.days }}days
+          name: Hedge-${{ inputs.symbol }}-${{ inputs.entry_time }}-${{ inputs.stop_percent }}SL-${{ inputs.days }}days
           path: results/
           if-no-files-found: warn
           retention-days: 90
